@@ -7,6 +7,7 @@ use std::{
 };
 
 use regex::Regex;
+use semver::Version;
 
 use fs::Fs;
 use http_client::HttpClient;
@@ -82,16 +83,41 @@ impl HostUserMapping {
                 host: Some(host),
                 container,
             } if host == container => Some("--userns=keep-id".to_string()),
-            // Podman maps host user to root by default
+            // Podman 4.3 introduced the following explicit syntax for mapping the host user.
+            Self::Map {
+                container: UserIds { uid, gid },
+                ..
+            } if docker
+                .cli_version()
+                .is_ok_and(|version| version >= Version::new(4, 3, 0))
+                && docker
+                    .runtime_version()
+                    .is_ok_and(|version| version >= Version::new(5, 1, 0)) =>
+            {
+                Some(format!("--userns=keep-id:uid={uid},gid={gid}"))
+            }
+            // Before Podman 5.1 however, a 0 in either field crashes in the runtime, see
+            // https://github.com/podman-container-tools/podman/issues/22078.
+            Self::Map {
+                container: UserIds { uid, gid },
+                ..
+            } if *uid != 0
+                && *gid != 0
+                && docker
+                    .cli_version()
+                    .is_ok_and(|version| version >= Version::new(4, 3, 0))
+                && docker
+                    .runtime_version()
+                    .is_ok_and(|version| version >= Version::new(4, 3, 0)) =>
+            {
+                Some(format!("--userns=keep-id:uid={uid},gid={gid}"))
+            }
+            // For legacy Podman, assume the host user is mapped to root by default
             Self::Map {
                 container: UserIds { uid: 0, gid: 0 },
                 ..
             } => None,
-            // Otherwise specify the container-side ids explicitly
-            Self::Map {
-                container: UserIds { uid, gid },
-                ..
-            } => Some(format!("--userns=keep-id:uid={uid},gid={gid}")),
+            Self::Map { .. } => Some("--userns=keep-id".to_string()),
         }
     }
 }
@@ -7773,7 +7799,7 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
                     host: Some(USER),
                     container: ROOT,
                 },
-                None,
+                Some("--userns=keep-id:uid=0,gid=0"),
             ),
             (
                 super::HostUserMapping::Map {
@@ -7787,7 +7813,7 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
                     host: None,
                     container: ROOT,
                 },
-                None,
+                Some("--userns=keep-id:uid=0,gid=0"),
             ),
             (
                 super::HostUserMapping::Map {
@@ -7809,6 +7835,44 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
                     container: USER,
                 },
                 Some("--userns=keep-id:uid=1000,gid=1000"),
+            ),
+        ] {
+            assert_eq!(
+                mapping.userns_flag(&docker).as_deref(),
+                expected,
+                "{mapping:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_legacy_podman_userns_flag() {
+        let mut docker = FakeDocker::new();
+        docker.set_podman(true);
+        docker.set_version(semver::Version::new(2, 0, 0));
+
+        const USER: UserIds = UserIds {
+            uid: 1000,
+            gid: 1000,
+        };
+        const OTHER: UserIds = UserIds {
+            uid: 2000,
+            gid: 2000,
+        };
+        for (mapping, expected) in [
+            (
+                super::HostUserMapping::Map {
+                    host: Some(OTHER),
+                    container: USER,
+                },
+                Some("--userns=keep-id"),
+            ),
+            (
+                super::HostUserMapping::Map {
+                    host: None,
+                    container: USER,
+                },
+                Some("--userns=keep-id"),
             ),
         ] {
             assert_eq!(
@@ -8410,6 +8474,7 @@ RUN echo $RUBY_VERSION2
 
     pub(crate) struct FakeDocker {
         podman: bool,
+        version: semver::Version,
         has_buildx: bool,
         state: Mutex<FakeDockerState>,
     }
@@ -8435,6 +8500,7 @@ RUN echo $RUBY_VERSION2
         pub(crate) fn new() -> Self {
             Self {
                 podman: false,
+                version: semver::Version::new(999, 999, 999),
                 has_buildx: true,
                 state: Mutex::default(),
             }
@@ -8458,12 +8524,21 @@ RUN echo $RUBY_VERSION2
         fn set_podman(&mut self, podman: bool) {
             self.podman = podman;
         }
+        fn set_version(&mut self, version: semver::Version) {
+            self.version = version;
+        }
     }
 
     #[async_trait]
     impl DockerClient for FakeDocker {
         fn is_podman(&self) -> bool {
             self.podman
+        }
+        fn cli_version(&self) -> Result<semver::Version, DevContainerError> {
+            Ok(self.version.clone())
+        }
+        fn runtime_version(&self) -> Result<semver::Version, DevContainerError> {
+            Ok(self.version.clone())
         }
         async fn inspect(&self, id: &String) -> Result<DockerInspect, DevContainerError> {
             if id == "mcr.microsoft.com/devcontainers/typescript-node:1-18-bookworm" {
