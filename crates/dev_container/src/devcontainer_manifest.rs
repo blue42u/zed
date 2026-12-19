@@ -2120,7 +2120,11 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
         let bind_mounts = build_resources
             .additional_mounts
             .iter()
-            .filter(|mount| mount.mount_type.eq_ignore_ascii_case("bind"))
+            .filter(|mount| {
+                mount
+                    .effective_docker_mount_type()
+                    .eq_ignore_ascii_case("bind")
+            })
             .map(|mount| mount.clone())
             .collect::<Vec<_>>();
         let remote_user_ids = match self
@@ -8812,9 +8816,11 @@ RUN echo $RUBY_VERSION2
         ) -> Result<UserIds, DevContainerError> {
             let mut state = self.state.lock();
             assert!(
-                additional_mounts
-                    .iter()
-                    .all(|mount| { mount.mount_type.eq_ignore_ascii_case("bind") }),
+                additional_mounts.iter().all(|mount| {
+                    mount
+                        .effective_docker_mount_type()
+                        .eq_ignore_ascii_case("bind")
+                }),
                 "Non-bind mount passed to resolve_user_ids, this may cause the temporary container to create volumes with the wrong default UID/GID"
             );
             if let Some(mount) = additional_mounts
