@@ -133,6 +133,27 @@ impl MountDefinition {
         Ok(mount)
     }
 
+    /// Parses a `docker run --volume` value. Returns `None` for anonymous volumes, which
+    /// have no source to pass on.
+    pub(crate) fn parse_volume_flag(value: &str) -> Option<Self> {
+        let mut parts = value.splitn(3, ':');
+        let source = parts.next()?;
+        let target = parts.next()?;
+        let options = parts.next().unwrap_or_default();
+        let mount_type = if source.starts_with('/') {
+            "bind"
+        } else {
+            "volume"
+        };
+        Some(Self {
+            source: Some(source.to_string()),
+            target: target.to_string(),
+            mount_type: Some(mount_type.to_string()),
+            read_only: options.split(',').any(|option| option == "ro"),
+            ..Default::default()
+        })
+    }
+
     /// Mount `type`, assuming the MountDefinition was parsed in a Docker `--mount` context
     pub(crate) fn effective_docker_mount_type(&self) -> &str {
         self.mount_type.as_deref().unwrap_or_else(|| {
@@ -1740,6 +1761,37 @@ mod test {
             mount.to_string(),
             r#"type=bind,"source=C:\with,""quotes""",target=/data,readonly,consistency=cached"#
         );
+    }
+
+    #[test]
+    fn should_parse_volume_flag() {
+        for (value, expected) in [
+            (
+                "/host:/data",
+                Some("type=bind,source=/host,target=/data,consistency=cached"),
+            ),
+            (
+                "/host:/data:ro,z",
+                Some("type=bind,source=/host,target=/data,readonly,consistency=cached"),
+            ),
+            (
+                "name:/data",
+                Some("type=volume,source=name,target=/data,consistency=cached"),
+            ),
+            (
+                "./host:/data",
+                Some("type=volume,source=./host,target=/data,consistency=cached"),
+            ),
+            ("/data", None),
+        ] {
+            assert_eq!(
+                MountDefinition::parse_volume_flag(value)
+                    .map(|mount| mount.to_string())
+                    .as_deref(),
+                expected,
+                "{value}"
+            );
+        }
     }
 
     #[test]

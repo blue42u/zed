@@ -2144,18 +2144,28 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
                 user: String::new(),
             };
         };
+        let run_args = self.dev_container().run_args.as_deref().unwrap_or_default();
+        let run_arg_mounts = run_arg_values(run_args, "--volume", Some("-v"))
+            .into_iter()
+            .filter_map(MountDefinition::parse_volume_flag)
+            .chain(
+                run_arg_values(run_args, "--mount", None)
+                    .into_iter()
+                    .filter_map(|value| MountDefinition::parse(value).log_err()),
+            );
         // Only bind mounts are passed to `resolve_user_ids`, since volume mounts might create a
         // volume that is named but not yet existing, and default that volume's contents to a
         // different UID/GID than the container's final UID/GID.
         let bind_mounts = build_resources
             .additional_mounts
             .iter()
+            .cloned()
+            .chain(run_arg_mounts)
             .filter(|mount| {
                 mount
                     .effective_docker_mount_type()
                     .eq_ignore_ascii_case("bind")
             })
-            .map(|mount| mount.clone())
             .collect::<Vec<_>>();
         let remote_user_ids = match self
             .docker_client
@@ -3405,6 +3415,35 @@ async fn host_user_ids() -> Result<UserIds, DevContainerError> {
     })
 }
 
+/// Values given to `long_flag` or `short_flag` in `run_args`, in order. Accepts the
+/// separate (`--flag value`), `=` (`--flag=value`) and attached short (`-fvalue`) forms.
+fn run_arg_values<'a>(
+    run_args: &'a [String],
+    long_flag: &str,
+    short_flag: Option<&str>,
+) -> Vec<&'a str> {
+    let mut values = Vec::new();
+    let mut args = run_args.iter();
+    while let Some(arg) = args.next() {
+        if arg == long_flag || short_flag.is_some_and(|short_flag| arg == short_flag) {
+            if let Some(value) = args.next() {
+                values.push(value.as_str());
+            }
+        } else if let Some(value) = arg
+            .strip_prefix(long_flag)
+            .and_then(|rest| rest.strip_prefix('='))
+            .or_else(|| {
+                let rest = arg.strip_prefix(short_flag?)?;
+                Some(rest.strip_prefix('=').unwrap_or(rest))
+            })
+            .filter(|value| !value.is_empty())
+        {
+            values.push(value);
+        }
+    }
+    values
+}
+
 fn get_remote_user_from_config(
     docker_config: &DockerInspect,
     docker_config_kind: DockerInspectKind,
@@ -3426,30 +3465,17 @@ fn get_remote_user_from_config(
             }
         }
     }
-    if matches!(docker_config_kind, DockerInspectKind::Image) {
-        if !matches!(
+    if matches!(docker_config_kind, DockerInspectKind::Image)
+        && !matches!(
             devcontainer.dev_container().build_type(),
             DevContainerBuildType::DockerCompose
-        ) && let Some(arg_user) =
-            devcontainer
-                .dev_container()
-                .run_args
-                .as_deref()
-                .and_then(|run_args| {
-                    run_args.iter().enumerate().rev().find_map(|(index, arg)| {
-                        if arg == "-u" || arg == "--user" {
-                            run_args.get(index + 1).map(String::as_str)
-                        } else {
-                            arg.strip_prefix("-u=")
-                                .or_else(|| arg.strip_prefix("-u"))
-                                .or_else(|| arg.strip_prefix("--user="))
-                                .filter(|user| !user.is_empty())
-                        }
-                    })
-                })
-        {
-            return Ok(arg_user.to_string());
-        }
+        )
+        && let Some(run_args) = devcontainer.dev_container().run_args.as_deref()
+        && let Some(arg_user) = run_arg_values(run_args, "--user", Some("-u"))
+            .into_iter()
+            .last()
+    {
+        return Ok(arg_user.to_string());
     }
     if let Some(image_user) = &docker_config.config.image_user {
         if !image_user.is_empty() {
@@ -7821,51 +7847,107 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
     #[gpui::test]
     async fn test_podman_resolves_remote_user_through_mounts(cx: &mut TestAppContext) {
         cx.executor().allow_parking();
-        let (test_dependencies, mut devcontainer_manifest) = init_podman_devcontainer_manifest(
-            cx,
-            r#"{
-                "image": "test_image:latest",
-                "remoteUser": "mountedUser",
-                "mounts": [
-                    "source=/example/passwd,target=/etc/passwd",
-                    "source=dataVolume,target=/data"
-                ]
-            }"#,
-        )
-        .await
-        .unwrap();
-        devcontainer_manifest.parse_nonremote_vars().unwrap();
-        let build_resources = docker_build_resources(&devcontainer_manifest).await;
+        for mounts_json in [
+            r#""mounts": [
+                "source=/example/passwd,target=/etc/passwd",
+                "source=dataVolume,target=/data"
+            ]"#,
+            r#""runArgs": [
+                "--volume", "/example/passwd:/etc/passwd:ro",
+                "--volume", "dataVolume:/data"
+            ]"#,
+            r#""runArgs": ["-v/example/passwd:/etc/passwd", "-v=dataVolume:/data", "-v", "/anonymous"]"#,
+            r#""runArgs": [
+                "--mount", "type=bind,source=/example/passwd,target=/etc/passwd",
+                "--mount=type=volume,source=dataVolume,target=/data"
+            ]"#,
+        ] {
+            let (test_dependencies, mut devcontainer_manifest) = init_podman_devcontainer_manifest(
+                cx,
+                &format!(
+                    r#"{{
+                        "image": "test_image:latest",
+                        "remoteUser": "mountedUser",
+                        {mounts_json}
+                    }}"#
+                ),
+            )
+            .await
+            .unwrap();
+            devcontainer_manifest.parse_nonremote_vars().unwrap();
+            let build_resources = docker_build_resources(&devcontainer_manifest).await;
 
-        let host_user_mapping = devcontainer_manifest
-            .determine_host_user_mapping(&build_resources)
-            .await;
-        #[cfg(target_os = "linux")]
-        {
+            let host_user_mapping = devcontainer_manifest
+                .determine_host_user_mapping(&build_resources)
+                .await;
+            #[cfg(target_os = "linux")]
+            {
+                assert_eq!(
+                    host_user_mapping,
+                    super::HostUserMapping::Map {
+                        host: super::host_user_ids().await.ok(),
+                        container: MOUNTED_USER_IDS
+                    },
+                    "{mounts_json}"
+                );
+                assert_eq!(
+                    test_dependencies
+                        .docker
+                        .recorded_user_id_resolutions("mountedUser"),
+                    ["/example/passwd"],
+                    "{mounts_json}"
+                );
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                assert_eq!(
+                    host_user_mapping,
+                    super::HostUserMapping::RuntimeInVM,
+                    "{mounts_json}"
+                );
+                assert!(
+                    test_dependencies
+                        .docker
+                        .recorded_user_id_resolutions("mountedUser")
+                        .is_empty(),
+                    "{mounts_json}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_run_arg_values() {
+        for (run_args, expected) in [
+            (vec!["--volume", "/a:/b"], vec!["/a:/b"]),
+            (vec!["--volume=/a:/b"], vec!["/a:/b"]),
+            (vec!["-v", "/a:/b"], vec!["/a:/b"]),
+            (vec!["-v=/a:/b"], vec!["/a:/b"]),
+            (vec!["-v/a:/b"], vec!["/a:/b"]),
+            (
+                vec!["-v", "/a:/b", "--volume", "/c:/d"],
+                vec!["/a:/b", "/c:/d"],
+            ),
+            (vec!["--volume", "/a:/b", "-v"], vec!["/a:/b"]),
+            (vec!["--volume="], vec![]),
+            (
+                vec!["--volumes-from", "other", "--volumes-from=other"],
+                vec![],
+            ),
+        ] {
+            let run_args = run_args.into_iter().map(String::from).collect::<Vec<_>>();
             assert_eq!(
-                host_user_mapping,
-                super::HostUserMapping::Map {
-                    host: super::host_user_ids().await.ok(),
-                    container: MOUNTED_USER_IDS
-                }
-            );
-            assert_eq!(
-                test_dependencies
-                    .docker
-                    .recorded_user_id_resolutions("mountedUser"),
-                ["/example/passwd"]
+                super::run_arg_values(&run_args, "--volume", Some("-v")),
+                expected,
+                "{run_args:?}"
             );
         }
-        #[cfg(not(target_os = "linux"))]
-        {
-            assert_eq!(host_user_mapping, super::HostUserMapping::RuntimeInVM);
-            assert!(
-                test_dependencies
-                    .docker
-                    .recorded_user_id_resolutions("mountedUser")
-                    .is_empty()
-            );
-        }
+        let run_args =
+            ["--mount", "type=bind", "-m", "1g", "--mount=type=volume"].map(String::from);
+        assert_eq!(
+            super::run_arg_values(&run_args, "--mount", None),
+            ["type=bind", "type=volume"]
+        );
     }
 
     #[gpui::test]
