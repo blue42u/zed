@@ -617,6 +617,9 @@ impl DockerClient for Docker {
         ]);
         if self.is_podman() {
             dump_command.arg("--security-opt=label=disable");
+            // --userns=host is Podman's default behavior, but it may be overridden by
+            // containers.conf or envvars. Set it explicitly here to avoid subid exhaustion.
+            dump_command.arg("--userns=host");
         }
         for mount in additional_mounts {
             dump_command.arg("--mount");
