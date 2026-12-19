@@ -35,6 +35,11 @@ pub(crate) struct DockerInspect {
     pub(crate) state: Option<DockerState>,
 }
 
+pub(crate) enum DockerInspectKind {
+    Image,
+    Container,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize, Eq, PartialEq, Default)]
 pub(crate) struct DockerConfigLabels {
     #[serde(

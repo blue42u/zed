@@ -24,7 +24,8 @@ use crate::{
     },
     docker::{
         Docker, DockerClient, DockerComposeConfig, DockerComposeService, DockerComposeServiceBuild,
-        DockerComposeServicePort, DockerComposeVolume, DockerInspect, DockerPs, UserIds,
+        DockerComposeServicePort, DockerComposeVolume, DockerInspect, DockerInspectKind, DockerPs,
+        UserIds,
     },
     features::{DevContainerFeatureJson, FeatureManifest, parse_oci_feature_ref},
     get_oci_token,
@@ -555,7 +556,7 @@ impl DevContainerManifest {
         };
 
         let container_user = get_container_user_from_config(&root_image, self)?;
-        let remote_user = get_remote_user_from_config(&root_image, self)?;
+        let remote_user = get_remote_user_from_config(&root_image, DockerInspectKind::Image, self)?;
 
         let builtin_env_content = format!(
             "_CONTAINER_USER={}\n_REMOTE_USER={}\n",
@@ -1089,7 +1090,8 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${{PATH:-\3}}/g' /etc/profile || true
             }
         };
 
-        let remote_user = get_remote_user_from_config(&running_container, self)?;
+        let remote_user =
+            get_remote_user_from_config(&running_container, DockerInspectKind::Container, self)?;
         let remote_workspace_folder = self.remote_workspace_folder()?;
 
         let remote_env = self.runtime_remote_env(&running_container.config.env_as_map()?)?;
@@ -1737,7 +1739,7 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${{PATH:-\3}}/g' /etc/profile || true
         if self.dev_container().update_remote_user_uid == Some(false) {
             return Ok(false);
         }
-        let remote_user = get_remote_user_from_config(image, self)?;
+        let remote_user = get_remote_user_from_config(image, DockerInspectKind::Image, self)?;
         Ok(remote_user != "root" && !remote_user.chars().all(|c| c.is_ascii_digit()))
     }
 
@@ -1755,7 +1757,7 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${{PATH:-\3}}/g' /etc/profile || true
             return Ok(image);
         }
 
-        let remote_user = get_remote_user_from_config(&image, self)?;
+        let remote_user = get_remote_user_from_config(&image, DockerInspectKind::Image, self)?;
 
         let image_user = image
             .config
@@ -2134,7 +2136,9 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
             return HostUserMapping::RuntimeInVM;
         }
 
-        let Some(remote_user) = get_remote_user_from_config(&build_resources.image, self).log_err()
+        let Some(remote_user) =
+            get_remote_user_from_config(&build_resources.image, DockerInspectKind::Image, self)
+                .log_err()
         else {
             return HostUserMapping::RemoteUserUnresolved {
                 user: String::new(),
@@ -2585,7 +2589,8 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
                 docker_inspect = self.docker_client.inspect(&docker_ps.id).await?;
             }
 
-            let remote_user = get_remote_user_from_config(&docker_inspect, self)?;
+            let remote_user =
+                get_remote_user_from_config(&docker_inspect, DockerInspectKind::Container, self)?;
 
             let remote_folder = self.remote_workspace_folder()?;
 
@@ -3402,6 +3407,7 @@ async fn host_user_ids() -> Result<UserIds, DevContainerError> {
 
 fn get_remote_user_from_config(
     docker_config: &DockerInspect,
+    docker_config_kind: DockerInspectKind,
     devcontainer: &DevContainerManifest,
 ) -> Result<String, DevContainerError> {
     if let DevContainer {
@@ -3420,27 +3426,30 @@ fn get_remote_user_from_config(
             }
         }
     }
-    if !matches!(
-        devcontainer.dev_container().build_type(),
-        DevContainerBuildType::DockerCompose
-    ) && let Some(arg_user) =
-        devcontainer
-            .dev_container()
-            .run_args
-            .as_deref()
-            .and_then(|run_args| {
-                run_args.iter().enumerate().rev().find_map(|(index, arg)| {
-                    if arg == "-u" || arg == "--user" {
-                        run_args.get(index + 1).map(String::as_str)
-                    } else {
-                        arg.strip_prefix("-u=")
-                            .or_else(|| arg.strip_prefix("--user="))
-                            .filter(|user| !user.is_empty())
-                    }
+    if matches!(docker_config_kind, DockerInspectKind::Image) {
+        if !matches!(
+            devcontainer.dev_container().build_type(),
+            DevContainerBuildType::DockerCompose
+        ) && let Some(arg_user) =
+            devcontainer
+                .dev_container()
+                .run_args
+                .as_deref()
+                .and_then(|run_args| {
+                    run_args.iter().enumerate().rev().find_map(|(index, arg)| {
+                        if arg == "-u" || arg == "--user" {
+                            run_args.get(index + 1).map(String::as_str)
+                        } else {
+                            arg.strip_prefix("-u=")
+                                .or_else(|| arg.strip_prefix("-u"))
+                                .or_else(|| arg.strip_prefix("--user="))
+                                .filter(|user| !user.is_empty())
+                        }
+                    })
                 })
-            })
-    {
-        return Ok(arg_user.to_string());
+        {
+            return Ok(arg_user.to_string());
+        }
     }
     if let Some(image_user) = &docker_config.config.image_user {
         if !image_user.is_empty() {
@@ -3678,8 +3687,8 @@ mod test {
         },
         docker::{
             DockerClient, DockerComposeConfig, DockerComposeService, DockerComposeServiceBuild,
-            DockerComposeVolume, DockerConfigLabels, DockerInspectConfig, DockerInspectMount,
-            DockerPs, UserIds,
+            DockerComposeVolume, DockerConfigLabels, DockerInspectConfig, DockerInspectKind,
+            DockerInspectMount, DockerPs, UserIds,
         },
         features::{DevContainerFeatureJson, FeatureManifest, FeatureOptionDefinition},
         oci::TokenResponse,
@@ -3892,8 +3901,12 @@ mod test {
             state: None,
         };
 
-        let remote_user =
-            get_remote_user_from_config(&given_docker_config, &devcontainer_manifest).unwrap();
+        let remote_user = get_remote_user_from_config(
+            &given_docker_config,
+            DockerInspectKind::Image,
+            &devcontainer_manifest,
+        )
+        .unwrap();
 
         assert_eq!(remote_user, "root".to_string())
     }
@@ -3920,7 +3933,11 @@ mod test {
             state: None,
         };
 
-        let remote_user = get_remote_user_from_config(&given_docker_config, &devcontainer_manifest);
+        let remote_user = get_remote_user_from_config(
+            &given_docker_config,
+            DockerInspectKind::Image,
+            &devcontainer_manifest,
+        );
 
         assert!(remote_user.is_ok());
         let remote_user = remote_user.expect("ok");
@@ -3930,25 +3947,41 @@ mod test {
     #[gpui::test]
     async fn should_get_remote_user_from_run_args(cx: &mut TestAppContext) {
         const IMAGE_USER: &str = "imageUser";
-        for (devcontainer_json, expected) in [
-            (r#"{"runArgs": ["--user", "runUser"]}"#, "runUser"),
-            (r#"{"runArgs": ["-u", "runUser"]}"#, "runUser"),
-            (r#"{"runArgs": ["--user=runUser"]}"#, "runUser"),
-            (r#"{"runArgs": ["-u=runUser"]}"#, "runUser"),
+        for (devcontainer_json, image_expected, container_expected) in [
+            (
+                r#"{"runArgs": ["--user", "runUser"]}"#,
+                "runUser",
+                IMAGE_USER,
+            ),
+            (r#"{"runArgs": ["-u", "runUser"]}"#, "runUser", IMAGE_USER),
+            (r#"{"runArgs": ["--user=runUser"]}"#, "runUser", IMAGE_USER),
+            (r#"{"runArgs": ["-u=runUser"]}"#, "runUser", IMAGE_USER),
+            (r#"{"runArgs": ["-urunUser"]}"#, "runUser", IMAGE_USER),
             (
                 r#"{"runArgs": ["--user", "ignoredUser", "--user", "runUser"]}"#,
                 "runUser",
+                IMAGE_USER,
             ),
             (
                 r#"{"runArgs": ["--user", "ignoredUser", "-u", "runUser"]}"#,
                 "runUser",
+                IMAGE_USER,
             ),
-            (r#"{"runArgs": ["--user", "runUser", "-u"]}"#, "runUser"),
-            (r#"{"runArgs": ["--userns=keep-id"]}"#, IMAGE_USER),
-            (r#"{"runArgs": ["--user"]}"#, IMAGE_USER),
-            (r#"{"runArgs": ["--user="]}"#, IMAGE_USER),
+            (
+                r#"{"runArgs": ["--user", "runUser", "-u"]}"#,
+                "runUser",
+                IMAGE_USER,
+            ),
+            (
+                r#"{"runArgs": ["--userns=keep-id"]}"#,
+                IMAGE_USER,
+                IMAGE_USER,
+            ),
+            (r#"{"runArgs": ["--user"]}"#, IMAGE_USER, IMAGE_USER),
+            (r#"{"runArgs": ["--user="]}"#, IMAGE_USER, IMAGE_USER),
             (
                 r#"{"runArgs": ["--user", "runUser"], "remoteUser": "remoteUser"}"#,
+                "remoteUser",
                 "remoteUser",
             ),
             (
@@ -3957,6 +3990,7 @@ mod test {
                     "service": "container",
                     "runArgs": ["--user", "runUser"]
                 }"#,
+                IMAGE_USER,
                 IMAGE_USER,
             ),
         ] {
@@ -3974,9 +4008,21 @@ mod test {
                 mounts: None,
                 state: None,
             };
-            let remote_user =
-                get_remote_user_from_config(&given_docker_config, &devcontainer_manifest).unwrap();
-            assert_eq!(remote_user, expected, "{devcontainer_json:?}");
+            let remote_user = get_remote_user_from_config(
+                &given_docker_config,
+                DockerInspectKind::Image,
+                &devcontainer_manifest,
+            )
+            .unwrap();
+            assert_eq!(remote_user, image_expected, "{devcontainer_json:?}");
+
+            let remote_user = get_remote_user_from_config(
+                &given_docker_config,
+                DockerInspectKind::Container,
+                &devcontainer_manifest,
+            )
+            .unwrap();
+            assert_eq!(remote_user, container_expected, "{devcontainer_json:?}");
         }
     }
 
